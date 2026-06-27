@@ -3375,3 +3375,207 @@ func TestCallCustomMethodTypedNilParams(t *testing.T) {
 		t.Fatalf("CallCustomMethod with typed-nil params: %v", err)
 	}
 }
+
+// recordingTransport wraps a [Transport], teeing every inbound message read by
+// the connection onto a channel so a test can observe what reached the wire.
+type recordingTransport struct {
+	Transport
+	read chan jsonrpc.Message
+}
+
+func (t *recordingTransport) Connect(ctx context.Context) (Connection, error) {
+	conn, err := t.Transport.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &recordingConn{Connection: conn, read: t.read}, nil
+}
+
+type recordingConn struct {
+	Connection
+	read chan jsonrpc.Message
+}
+
+func (c *recordingConn) Read(ctx context.Context) (jsonrpc.Message, error) {
+	msg, err := c.Connection.Read(ctx)
+	if err == nil {
+		// Non-blocking: never stall the read loop if the test stops draining.
+		select {
+		case c.read <- msg:
+		default:
+		}
+	}
+	return msg, err
+}
+
+// TestServerCustomNotifications exercises the server-side custom-notification
+// additions that complete #956: AddSendingCustomNotification + NotifyCustomMethod
+// (server -> client send) and AddReceivingCustomNotification (client -> server
+// receive).
+func TestServerCustomNotifications(t *testing.T) {
+	type channelParams struct {
+		ParamsBase
+		Body string `json:"body"`
+	}
+
+	const sendMethod = "notifications/acme/channel"
+	const recvMethod = "notifications/acme/event"
+
+	ctx := context.Background()
+
+	// Server -> client: register a custom notification and send it; assert the
+	// payload reaches the client connection.
+	t.Run("send", func(t *testing.T) {
+		s := NewServer(testImpl, nil)
+		if err := AddSendingCustomNotification(s, sendMethod); err != nil {
+			t.Fatal(err)
+		}
+
+		ct, st := NewInMemoryTransports()
+		ss, err := s.Connect(ctx, st, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ss.Close() })
+
+		recorder := &recordingTransport{Transport: ct, read: make(chan jsonrpc.Message, 64)}
+		c := NewClient(testImpl, nil)
+		cs, err := c.Connect(ctx, recorder, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cs.Close() })
+
+		if err := NotifyCustomMethod(ctx, ss, sendMethod, &channelParams{Body: "hello"}); err != nil {
+			t.Fatalf("NotifyCustomMethod: %v", err)
+		}
+
+		// Wait for the custom notification to arrive on the client's wire.
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case msg := <-recorder.read:
+				req, ok := msg.(*jsonrpc.Request)
+				if !ok || req.Method != sendMethod {
+					continue
+				}
+				if req.IsCall() {
+					t.Fatalf("custom notification arrived with an id: %v", req.ID)
+				}
+				var got channelParams
+				if err := json.Unmarshal(req.Params, &got); err != nil {
+					t.Fatalf("unmarshaling params %q: %v", req.Params, err)
+				}
+				if got.Body != "hello" {
+					t.Fatalf("unexpected body: got %q, want %q", got.Body, "hello")
+				}
+				return
+			case <-deadline:
+				t.Fatal("timed out waiting for custom notification on the client")
+			}
+		}
+	})
+
+	// The send-side gate must reject an unregistered custom notification.
+	t.Run("send unregistered", func(t *testing.T) {
+		s := NewServer(testImpl, nil)
+		ct, st := NewInMemoryTransports()
+		ss, err := s.Connect(ctx, st, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ss.Close() })
+
+		c := NewClient(testImpl, nil)
+		cs, err := c.Connect(ctx, ct, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cs.Close() })
+
+		if err := NotifyCustomMethod(ctx, ss, "notifications/acme/unregistered", &channelParams{Body: "x"}); err == nil {
+			t.Fatal("NotifyCustomMethod: expected error for unregistered notification, got nil")
+		}
+	})
+
+	// Client -> server: register a receiving custom notification and have the
+	// client raw-send it; assert the handler observes the payload.
+	t.Run("receive", func(t *testing.T) {
+		got := make(chan string, 1)
+		s := NewServer(testImpl, nil)
+		if err := AddReceivingCustomNotification(s, recvMethod,
+			func(ctx context.Context, ss *ServerSession, params *channelParams) error {
+				got <- params.Body
+				return nil
+			}); err != nil {
+			t.Fatal(err)
+		}
+
+		ct, st := NewInMemoryTransports()
+		ss, err := s.Connect(ctx, st, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ss.Close() })
+
+		c := NewClient(testImpl, nil)
+		cs, err := c.Connect(ctx, ct, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cs.Close() })
+
+		// Send the notification over the raw connection, mirroring the raw-call
+		// style used by TestCustomMethods.
+		if err := cs.getConn().Notify(ctx, recvMethod, &channelParams{Body: "world"}); err != nil {
+			t.Fatalf("Notify: %v", err)
+		}
+
+		select {
+		case body := <-got:
+			if body != "world" {
+				t.Fatalf("unexpected body: got %q, want %q", body, "world")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for inbound custom notification on the server")
+		}
+	})
+}
+
+// TestServerCustomNotificationRejectsBadMethods covers the registration guards
+// for the server-side custom-notification API.
+func TestServerCustomNotificationRejectsBadMethods(t *testing.T) {
+	type params struct{ ParamsBase }
+
+	t.Run("sending requires notifications prefix", func(t *testing.T) {
+		s := NewServer(testImpl, nil)
+		if err := AddSendingCustomNotification(s, "acme/channel"); err == nil {
+			t.Fatal("AddSendingCustomNotification: expected error for missing notifications/ prefix, got nil")
+		}
+	})
+
+	t.Run("sending rejects standard method", func(t *testing.T) {
+		s := NewServer(testImpl, nil)
+		if err := AddSendingCustomNotification(s, "notifications/progress"); err == nil {
+			t.Fatal("AddSendingCustomNotification: expected error when shadowing a standard method, got nil")
+		}
+	})
+
+	t.Run("receiving requires notifications prefix", func(t *testing.T) {
+		s := NewServer(testImpl, nil)
+		err := AddReceivingCustomNotification(s, "acme/event",
+			func(ctx context.Context, ss *ServerSession, p *params) error { return nil })
+		if err == nil {
+			t.Fatal("AddReceivingCustomNotification: expected error for missing notifications/ prefix, got nil")
+		}
+	})
+
+	t.Run("receiving rejects standard method", func(t *testing.T) {
+		s := NewServer(testImpl, nil)
+		err := AddReceivingCustomNotification(s, "notifications/cancelled",
+			func(ctx context.Context, ss *ServerSession, p *params) error { return nil })
+		if err == nil {
+			t.Fatal("AddReceivingCustomNotification: expected error when shadowing a standard method, got nil")
+		}
+	})
+}

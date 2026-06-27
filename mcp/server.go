@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -60,8 +61,13 @@ type Server struct {
 	// receiveMethods is the merged map of methods this server may receive
 	// from a client: it always contains the standard server methods (from
 	// serverMethodInfos) plus any custom methods registered via
-	// [AddReceivingCustomMethod].
+	// [AddReceivingCustomMethod] and [AddReceivingCustomNotification].
 	receiveMethods map[string]methodInfo
+	// sendMethods is the list of methods this server may send to a
+	// client: it always contains the standard client methods (from
+	// clientMethodInfos) plus any custom methods registered via
+	// [AddSendingCustomNotification].
+	sendMethods map[string]methodInfo
 }
 
 // ServerOptions is used to configure behavior of the server.
@@ -211,6 +217,9 @@ func NewServer(impl *Implementation, options *ServerOptions) *Server {
 	receiveMethods := make(map[string]methodInfo, len(serverMethodInfos))
 	maps.Copy(receiveMethods, serverMethodInfos)
 
+	sendMethods := make(map[string]methodInfo, len(clientMethodInfos))
+	maps.Copy(sendMethods, clientMethodInfos)
+
 	s := &Server{
 		impl:                        impl,
 		opts:                        opts,
@@ -226,6 +235,7 @@ func NewServer(impl *Implementation, options *ServerOptions) *Server {
 		resourceSubscriptions:       make(map[string]map[*ServerSession]jsonrpc.ID),
 		pendingNotifications:        make(map[string]*time.Timer),
 		receiveMethods:              receiveMethods,
+		sendMethods:                 sendMethods,
 	}
 	s.AddReceivingMiddleware(serverMultiRoundTripMiddleware())
 	return s
@@ -1768,7 +1778,11 @@ func initializeMethodInfo() methodInfo {
 	return info
 }
 
-func (ss *ServerSession) sendingMethodInfos() map[string]methodInfo { return clientMethodInfos }
+func (ss *ServerSession) sendingMethodInfos() map[string]methodInfo {
+	ss.server.mu.Lock()
+	defer ss.server.mu.Unlock()
+	return ss.server.sendMethods
+}
 
 func (s *Server) receivingMethodInfos() map[string]methodInfo {
 	s.mu.Lock()
@@ -2084,4 +2098,108 @@ func AddReceivingCustomMethod[P paramsPtr[T], R Result, T any](
 	defer s.mu.Unlock()
 	s.receiveMethods[method] = newServerMethodInfo(typed, missingParamsOK)
 	return nil
+}
+
+// AddReceivingCustomNotification registers a handler for a custom (non-standard)
+// JSON-RPC notification on the server.
+//
+// When a client sends a notification with the given method name, the params
+// will be unmarshaled into P and the handler will be called. Notifications have
+// no result, so the handler returns only an error.
+//
+// This is the notification counterpart to [AddReceivingCustomMethod]: a
+// notification carries no JSON-RPC id, so it must be registered separately to
+// pass the SDK's request/notification validation (a method registered via
+// [AddReceivingCustomMethod] would be rejected when received without an id).
+//
+// Custom notifications go through the server's middleware chain just like
+// standard MCP notifications (e.g. notifications/progress).
+//
+// P must implement [Params], which is most easily done by embedding
+// [ParamsBase]:
+//
+//	type ChannelParams struct {
+//	    mcp.ParamsBase
+//	    Body string `json:"body"`
+//	}
+//
+//	if err := mcp.AddReceivingCustomNotification(server, "notifications/acme/channel",
+//	    func(ctx context.Context, ss *mcp.ServerSession, params *ChannelParams) error {
+//	        log.Println(params.Body)
+//	        return nil
+//	    }); err != nil {
+//	    return err
+//	}
+//
+// AddReceivingCustomNotification returns an error if method does not carry the
+// "notifications/" prefix, or if it is the name of a standard MCP method.
+// Registering the same custom notification twice replaces the previous handler.
+func AddReceivingCustomNotification[P paramsPtr[T], T any](
+	s *Server,
+	method string,
+	handler func(ctx context.Context, ss *ServerSession, params P) error,
+) error {
+	if !strings.HasPrefix(method, "notifications/") {
+		return fmt.Errorf("mcp: AddReceivingCustomNotification: %q must carry the %q prefix", method, "notifications/")
+	}
+	if _, ok := serverMethodInfos[method]; ok {
+		return fmt.Errorf("mcp: AddReceivingCustomNotification: %q shadows a standard MCP method", method)
+	}
+
+	// Notifications have no result. The typed handler returns a nil Result so
+	// that the jsonrpc2 layer doesn't try to reply to an id-less request.
+	typed := typedServerMethodHandler[P, Result](func(ctx context.Context, req *ServerRequest[P]) (Result, error) {
+		return nil, handler(ctx, req.Session, req.Params)
+	})
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.receiveMethods[method] = newServerMethodInfo(typed, notification|missingParamsOK)
+	return nil
+}
+
+// AddSendingCustomNotification registers a custom (non-standard) JSON-RPC
+// notification that the server may send to the client.
+//
+// Registration is decoupled from sending: extensions typically call this during
+// setup, while the actual send site uses [NotifyCustomMethod].
+//
+//	if err := mcp.AddSendingCustomNotification(s, "notifications/acme/channel"); err != nil {
+//	    return err
+//	}
+//	// ... later, anywhere a *ServerSession is available:
+//	err := mcp.NotifyCustomMethod(ctx, ss, "notifications/acme/channel", &ChannelParams{Body: "hi"})
+//
+// AddSendingCustomNotification returns an error if method does not carry the
+// "notifications/" prefix, or if it is the name of a standard MCP method.
+// Registering the same method twice replaces the previous registration.
+func AddSendingCustomNotification(s *Server, method string) error {
+	if !strings.HasPrefix(method, "notifications/") {
+		return fmt.Errorf("mcp: AddSendingCustomNotification: %q must carry the %q prefix", method, "notifications/")
+	}
+	if _, ok := clientMethodInfos[method]; ok {
+		return fmt.Errorf("mcp: AddSendingCustomNotification: %q shadows a standard MCP method", method)
+	}
+
+	// A notification has no result, so the dispatch path never calls newResult;
+	// an empty methodInfo is enough to pass the send-side gate.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sendMethods[method] = methodInfo{}
+	return nil
+}
+
+// NotifyCustomMethod sends a custom (non-standard) JSON-RPC notification from
+// the server to the client associated with this session.
+//
+// The method must carry the "notifications/" prefix and must have been
+// registered on the session's server via [AddSendingCustomNotification].
+// Notifications are one-way: there is no result.
+func NotifyCustomMethod[P paramsPtr[PT], PT any](
+	ctx context.Context,
+	ss *ServerSession,
+	method string,
+	params P,
+) error {
+	return handleNotify(ctx, method, &ServerRequest[P]{Session: ss, Params: params})
 }
